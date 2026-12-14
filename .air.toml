@@ -2,7 +2,7 @@ root = "."
 tmp_dir = ".tmp"
 
 [build]
-  bin = "bin/blog-debug"
+  entrypoint = ["./bin/blog-debug"]
   full_bin = "./bin/blog-debug"
   cmd = "go tool mage build:dev"
   delay = 200

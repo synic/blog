@@ -3,7 +3,9 @@ name: Release and publish Docker image
 
 # Pushes to main only build and save the generated images cache, since tag runs
 # can only restore caches saved from the default branch. Docker images are
-# built and published on release tags only.
+# built and published on release tags, and rebuilt weekly from the latest
+# release tag (pushing only `latest`) so base image security fixes reach
+# production without a new release.
 on:  # yamllint disable-line rule:truthy
   push:
     branches:
@@ -11,6 +13,9 @@ on:  # yamllint disable-line rule:truthy
     tags:
       - "v[0-9]+.[0-9]+.[0-9]+"
       - "v[0-9]+.[0-9]+.[0-9]+-*"
+  schedule:
+    - cron: '0 9 * * 1'
+  workflow_dispatch:
 
 env:
   REGISTRY: ghcr.io
@@ -40,11 +45,24 @@ jobs:
     if: always() && (needs.create-release.result == 'success' || needs.create-release.result == 'skipped')
     needs: create-release
     runs-on: ubuntu-latest
+    env:
+      PUBLISH: ${{ startsWith(github.ref, 'refs/tags/v') || github.event_name != 'push' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
           fetch-depth: "0"
+
+      # Scheduled/manual rebuilds run on main, so check out the latest release.
+      - name: Resolve release
+        id: release
+        run: |
+          if [ "$GITHUB_EVENT_NAME" != push ]; then
+            git checkout --detach "$(git describe --tags --abbrev=0 --match 'v[0-9]*')"
+          fi
+          tag=$(git describe --tags --exact-match --match 'v[0-9]*' 2>/dev/null || true)
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+          echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Log in to the Container registry
         uses: docker/login-action@v4
@@ -79,7 +97,8 @@ jobs:
       # restore that same cache above.
       - name: Save generated images
         if: >-
-          github.ref == 'refs/heads/main'
+          github.event_name == 'push'
+          && github.ref == 'refs/heads/main'
           && steps.images-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v5
         with:
@@ -87,16 +106,16 @@ jobs:
           key: images-${{ hashFiles('assets/images/**', 'assets/articles/**') }}
 
       - name: Set up QEMU
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: env.PUBLISH == 'true'
         uses: docker/setup-qemu-action@v4
 
       - name: Set up Docker Buildx
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: env.PUBLISH == 'true'
         id: buildx
         uses: docker/setup-buildx-action@v4
 
       - name: Extract metadata (tags, labels) for Docker
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: env.PUBLISH == 'true'
         id: meta
         uses: docker/metadata-action@v6
         with:
@@ -106,9 +125,12 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest
+          labels: |
+            org.opencontainers.image.version=${{ steps.release.outputs.version }}
+            org.opencontainers.image.revision=${{ steps.release.outputs.revision }}
 
       - name: Build and push Docker image
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: env.PUBLISH == 'true'
         uses: docker/build-push-action@v7
         with:
           context: .
